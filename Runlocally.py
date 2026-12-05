@@ -14,8 +14,11 @@ N would have been given, then builds that job's sandbox under
 copying in the executable and everything in Transfer_Input_Files -- flattened to
 their basenames, which is what the worker node sees and why the arguments in
 JobInfo/*.txt say "test_signal.txt" and not "FilePaths/test_signal.txt".  Then
-it runs the executable there with that job's arguments, output on your terminal
-and saved to job.out next to the sandbox.
+it runs the executable there with that job's arguments.  stdout and stderr are
+shown on your terminal and written to the files the submit file names in Output
+and Error, exactly as a condor node would write them (macros expanded, relative
+to the job's initialdir).  If the submit file has no Output/Error, they go to
+<sandbox>.stdout and <sandbox>.stderr instead.
 
 Run it from the same directory you run condor_submit from (the repo root), so
 that relative paths in the submit file resolve; or pass --submit-dir.
@@ -27,6 +30,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 
 MACRO = re.compile(r"\$\(([^()]+)\)")
 
@@ -155,6 +159,14 @@ def die(msg):
 # --------------------------------------------------------------------------- #
 # building the sandbox
 # --------------------------------------------------------------------------- #
+def pump(src, *sinks):
+    """Copy lines from a job's pipe to every sink (terminal and file), as they come."""
+    for line in src:
+        for s in sinks:
+            s.write(line)
+            s.flush()
+
+
 def bring_in(src, dest_dir, how, notes):
     """Put src into dest_dir under its basename, as Condor's file transfer would."""
     name = os.path.basename(src.rstrip("/"))
@@ -270,6 +282,11 @@ def main():
     def resolve(p):
         return p if os.path.isabs(p) else os.path.normpath(os.path.join(iwd, p))
 
+    def stream_path(key, fallback):
+        """Where Condor would write the job's Output/Error for this ProcId."""
+        val = expand(macros.get(key, ""), macros, undefined)
+        return resolve(val) if val else fallback
+
     tag = f"{os.path.splitext(os.path.basename(jdl))[0]}.proc{opts.procid}"
     sandbox = os.path.abspath(os.path.join(opts.dir, tag))
     if os.path.isdir(sandbox) and not opts.keep:
@@ -304,6 +321,9 @@ def main():
     env["_CONDOR_JOB_IWD"] = iwd
     env["CONDOR_LOCAL_TRIAL"] = tag
 
+    stdout_path = stream_path("output", sandbox + ".stdout")
+    stderr_path = stream_path("error", sandbox + ".stderr")
+
     print(f"submit file   {jdl}")
     print(f"ProcId        {opts.procid} of {len(items)}")
     if queue["kind"] == "from":
@@ -312,6 +332,8 @@ def main():
     print(f"arguments     {arguments}")
     print(f"sandbox       {sandbox}")
     print(f"files in      {', '.join(sorted(os.listdir(sandbox))) or '(none)'}")
+    print(f"stdout        {stdout_path}")
+    print(f"stderr        {stderr_path}")
     for n in notes:
         print(f"  ! {n}")
     if undefined:
@@ -324,17 +346,22 @@ def main():
         print("  " + " ".join(shlex.quote(a) for a in argv))
         return 0
 
-    # The log lives beside the sandbox, not inside it, so the job sees exactly
-    # the files Condor would have transferred and nothing else.
-    logpath = sandbox + ".out"
-    print(f"--- running (output also going to {logpath}) " + "-" * 20)
-    with open(logpath, "w") as log:
+    # The output files are not inside the sandbox, so the job sees exactly the
+    # files Condor would have transferred and nothing else.
+    for p in (stdout_path, stderr_path):
+        os.makedirs(os.path.dirname(p), exist_ok=True)
+    print("--- running " + "-" * 45)
+    with open(stdout_path, "w") as out_f, open(stderr_path, "w") as err_f:
         proc = subprocess.Popen(argv, cwd=sandbox, env=env, stdin=subprocess.DEVNULL,
-                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                 text=True, bufsize=1)
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            log.write(line)
+        # two pipes must be drained at once or the job can block on a full one
+        readers = [threading.Thread(target=pump, args=(proc.stdout, sys.stdout, out_f)),
+                   threading.Thread(target=pump, args=(proc.stderr, sys.stderr, err_f))]
+        for t in readers:
+            t.start()
+        for t in readers:
+            t.join()
         rc = proc.wait()
     print("-" * 60)
     print(f"exit code {rc}   sandbox: {sandbox}")
